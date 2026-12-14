@@ -8,17 +8,23 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; color: #fff;
     font-family: -apple-system, sans-serif; overflow: hidden; }
-  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #wrap { position: fixed; inset: 0; }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 12px;
     justify-content: center; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
   button { font-size: 18px; padding: 14px 22px; border: 0; border-radius: 999px;
     background: rgba(255,255,255,0.85); color: #000; }
   #status { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 0; right: 0;
-    text-align: center; font-size: 16px; text-shadow: 0 0 6px #000; }
+    text-align: center; font-size: 18px; text-shadow: 0 0 6px #000; z-index: 5; }
 </style>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 </head>
 <body>
-<video id="cam" autoplay playsinline muted></video>
+<div id="wrap">
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
 <div id="status">Tap Start</div>
 <div id="bar">
   <button id="start">Start</button>
@@ -27,6 +33,8 @@
 
 <script>
 const video = document.getElementById('cam');
+const overlay = document.getElementById('overlay');
+const octx = overlay.getContext('2d');
 const statusEl = document.getElementById('status');
 const startBtn = document.getElementById('start');
 const flipBtn = document.getElementById('flip');
@@ -34,20 +42,49 @@ const flipBtn = document.getElementById('flip');
 let facing = 'environment';
 let stream = null;
 let audioCtx = null;
+let model = null;
+let running = false;
+let detectedBefore = false;
+let lastSeen = 0;
 let lastDing = 0;
-let lastMotion = 0;
-let wakeLock = null;
 
-const canvas = document.createElement('canvas');
-canvas.width = 64; canvas.height = 48;
-const ctx = canvas.getContext('2d', { willReadFrequently: true });
-let previous = null;
+// Settings you can change.
+const MIN_CONFIDENCE = 0.5;    // person detector: lower = detects more, more false alarms
+const RED_MIN_PIXELS = 40;     // how many red edge pixels count as a red box (out of a 320 x 240 picture)
+const COOLDOWN_MS = 5000;      // minimum time between dings
+const GONE_AFTER_MS = 3000;    // nothing detected for this long before the next ding can happen
 
-// Sensitivity: raise these numbers if it dings too easily.
-const MOTION_THRESHOLD = 12;
-const MOTION_AMOUNT = 0.03;
-const COOLDOWN_MS = 5000;
-const CLEAR_AFTER_MS = 3000;
+// A small hidden canvas used to look at the colors in each frame.
+const W = 320, H = 240;
+const scan = document.createElement('canvas');
+scan.width = W; scan.height = H;
+const sctx = scan.getContext('2d', { willReadFrequently: true });
+
+function isRed(r, g, b) {
+  return r > 150 && r > g * 1.8 && r > b * 1.8;
+}
+
+// Looks for bright red pixels. A drawn rectangle outline is thin, so we count the red pixels
+// and find the area they cover. Returns a box or null.
+function findRed() {
+  sctx.drawImage(video, 0, 0, W, H);
+  const d = sctx.getImageData(0, 0, W, H).data;
+  let count = 0, minX = W, minY = H, maxX = 0, maxY = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      if (isRed(d[i], d[i+1], d[i+2])) {
+        count++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (count < RED_MIN_PIXELS) return null;
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY, count };
+}
 
 function ding() {
   if (!audioCtx) return;
@@ -68,61 +105,95 @@ function ding() {
 
 async function openCamera() {
   if (stream) stream.getTracks().forEach(t => t.stop());
-  previous = null;
   stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 } },
     audio: false
   });
   video.srcObject = stream;
   await video.play();
+  overlay.width = video.videoWidth;
+  overlay.height = video.videoHeight;
 }
 
-function check() {
+async function loop() {
+  if (!running) return;
   if (video.readyState >= 2) {
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    if (previous) {
-      let changed = 0;
-      const pixels = data.length / 4;
-      for (let i = 0; i < data.length; i += 4) {
-        const diff = Math.abs(data[i] - previous[i]) +
-                     Math.abs(data[i+1] - previous[i+1]) +
-                     Math.abs(data[i+2] - previous[i+2]);
-        if (diff / 3 > MOTION_THRESHOLD) changed++;
-      }
-      const moving = changed / pixels > MOTION_AMOUNT;
-      const now = Date.now();
-      if (moving) {
-        if (now - lastMotion > CLEAR_AFTER_MS && now - lastDing > COOLDOWN_MS) {
-          ding();
-          lastDing = now;
-          statusEl.textContent = 'Customer!';
-          setTimeout(() => { statusEl.textContent = 'Watching...'; }, 2500);
-        }
-        lastMotion = now;
-      }
+    if (overlay.width !== video.videoWidth) {
+      overlay.width = video.videoWidth;
+      overlay.height = video.videoHeight;
     }
-    previous = new Uint8ClampedArray(data);
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+    octx.lineWidth = 4;
+    octx.font = '20px -apple-system, sans-serif';
+
+    let found = false;
+
+    // 1. Red box detection (works right away).
+    const red = findRed();
+    if (red) {
+      found = true;
+      const sx = overlay.width / W, sy = overlay.height / H;
+      octx.strokeStyle = '#ffd400';
+      octx.fillStyle = '#ffd400';
+      octx.strokeRect(red.x * sx, red.y * sy, red.w * sx, red.h * sy);
+      octx.fillText('Red box', red.x * sx + 6, red.y * sy + 24);
+    }
+
+    // 2. Person detection (once the model has loaded).
+    if (model) {
+      const results = await model.detect(video);
+      const people = results.filter(r => r.class === 'person' && r.score >= MIN_CONFIDENCE);
+      octx.strokeStyle = '#00ff66';
+      octx.fillStyle = '#00ff66';
+      people.forEach(p => {
+        const [x, y, w, h] = p.bbox;
+        octx.strokeRect(x, y, w, h);
+        octx.fillText('Person ' + Math.round(p.score * 100) + '%', x + 6, y + 24);
+      });
+      if (people.length > 0) found = true;
+    }
+
+    // Ding when something newly appears.
+    const now = Date.now();
+    if (found) {
+      if (!detectedBefore && now - lastSeen > GONE_AFTER_MS && now - lastDing > COOLDOWN_MS) {
+        ding();
+        lastDing = now;
+        statusEl.textContent = 'Customer!';
+      }
+      detectedBefore = true;
+      lastSeen = now;
+    } else if (now - lastSeen > GONE_AFTER_MS) {
+      detectedBefore = false;
+      statusEl.textContent = model ? 'Watching...' : 'Watching (loading person detector...)';
+    }
   }
-  setTimeout(check, 250);
+  setTimeout(loop, 250);
 }
 
 async function keepAwake() {
-  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
 }
 
 startBtn.addEventListener('click', async () => {
   try {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     await audioCtx.resume();
-    await openCamera();
     startBtn.hidden = true;
+    statusEl.textContent = 'Starting camera...';
+    await openCamera();
     flipBtn.hidden = false;
-    statusEl.textContent = 'Watching...';
+    running = true;
     keepAwake();
-    check();
+    statusEl.textContent = 'Watching (loading person detector...)';
+    loop();
+    // Load the person model in the background so red box detection starts immediately.
+    cocoSsd.load({ base: 'lite_mobilenet_v2' })
+      .then(m => { model = m; })
+      .catch(e => { statusEl.textContent = 'Person detector failed to load. Red box still works.'; });
   } catch (e) {
-    statusEl.textContent = 'Camera blocked. Allow it in Safari settings.';
+    statusEl.textContent = 'Problem: ' + (e.message || e);
+    startBtn.hidden = false;
   }
 });
 
@@ -132,7 +203,7 @@ flipBtn.addEventListener('click', async () => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && startBtn.hidden) keepAwake();
+  if (document.visibilityState === 'visible' && stream) keepAwake();
 });
 </script>
 </body>
