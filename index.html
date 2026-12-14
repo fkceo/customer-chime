@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Customer Chime</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font-family: -apple-system, sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 12px;
+    justify-content: center; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
+  button { font-size: 18px; padding: 14px 22px; border: 0; border-radius: 999px;
+    background: rgba(255,255,255,0.85); color: #000; }
+  #status { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 0; right: 0;
+    text-align: center; font-size: 16px; text-shadow: 0 0 6px #000; }
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div id="status">Tap Start</div>
+<div id="bar">
+  <button id="start">Start</button>
+  <button id="flip" hidden>Switch Camera</button>
+</div>
+
+<script>
+const video = document.getElementById('cam');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const flipBtn = document.getElementById('flip');
+
+let facing = 'environment';
+let stream = null;
+let audioCtx = null;
+let lastDing = 0;
+let lastMotion = 0;
+let wakeLock = null;
+
+const canvas = document.createElement('canvas');
+canvas.width = 64; canvas.height = 48;
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+let previous = null;
+
+// Sensitivity: raise these numbers if it dings too easily.
+const MOTION_THRESHOLD = 12;
+const MOTION_AMOUNT = 0.03;
+const COOLDOWN_MS = 5000;
+const CLEAR_AFTER_MS = 3000;
+
+function ding() {
+  if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  [880, 1320].forEach((freq, i) => {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, now + i * 0.15);
+    gain.gain.exponentialRampToValueAtTime(0.5, now + i * 0.15 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.15 + 0.8);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(now + i * 0.15);
+    osc.stop(now + i * 0.15 + 0.9);
+  });
+}
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  previous = null;
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+function check() {
+  if (video.readyState >= 2) {
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    if (previous) {
+      let changed = 0;
+      const pixels = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const diff = Math.abs(data[i] - previous[i]) +
+                     Math.abs(data[i+1] - previous[i+1]) +
+                     Math.abs(data[i+2] - previous[i+2]);
+        if (diff / 3 > MOTION_THRESHOLD) changed++;
+      }
+      const moving = changed / pixels > MOTION_AMOUNT;
+      const now = Date.now();
+      if (moving) {
+        if (now - lastMotion > CLEAR_AFTER_MS && now - lastDing > COOLDOWN_MS) {
+          ding();
+          lastDing = now;
+          statusEl.textContent = 'Customer!';
+          setTimeout(() => { statusEl.textContent = 'Watching...'; }, 2500);
+        }
+        lastMotion = now;
+      }
+    }
+    previous = new Uint8ClampedArray(data);
+  }
+  setTimeout(check, 250);
+}
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+startBtn.addEventListener('click', async () => {
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    await audioCtx.resume();
+    await openCamera();
+    startBtn.hidden = true;
+    flipBtn.hidden = false;
+    statusEl.textContent = 'Watching...';
+    keepAwake();
+    check();
+  } catch (e) {
+    statusEl.textContent = 'Camera blocked. Allow it in Safari settings.';
+  }
+});
+
+flipBtn.addEventListener('click', async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  try { await openCamera(); } catch (e) { statusEl.textContent = 'Could not switch camera.'; }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && startBtn.hidden) keepAwake();
+});
+</script>
+</body>
+</html>
