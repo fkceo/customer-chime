@@ -9,7 +9,7 @@
   html, body { margin: 0; height: 100%; background: #000; color: #fff;
     font-family: -apple-system, sans-serif; overflow: hidden; }
   #wrap { position: fixed; inset: 0; }
-  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 12px;
     justify-content: center; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
   button { font-size: 18px; padding: 14px 22px; border: 0; border-radius: 999px;
@@ -44,69 +44,93 @@ let stream = null;
 let audioCtx = null;
 let model = null;
 let running = false;
-let detectedBefore = false;
-let lastSeen = 0;
-let lastDing = 0;
+
+// The four squares. Position 0 = top left, 1 = top right, 2 = bottom left, 3 = bottom right.
+// Right side = front of the shop (double ding). Left side = back (single ding).
+const ZONES = [
+  { name: 'Back top left',      dings: 1 },
+  { name: 'Front top right',    dings: 2 },
+  { name: 'Back bottom left',   dings: 1 },
+  { name: 'Front bottom right', dings: 2 }
+];
+ZONES.forEach(z => { z.present = false; z.lastSeen = 0; z.lastDing = 0; z.box = null; });
 
 // Settings you can change.
-const MIN_CONFIDENCE = 0.5;    // person detector: lower = detects more, more false alarms
-const RED_MIN_PIXELS = 40;     // how many red edge pixels count as a red box (out of a 320 x 240 picture)
-const COOLDOWN_MS = 5000;      // minimum time between dings
-const GONE_AFTER_MS = 3000;    // nothing detected for this long before the next ding can happen
+const MIN_CONFIDENCE = 0.3;    // person detector. Lower = detects smaller or blurrier people, more false alarms
+const RED_MIN_PIXELS = 6;      // red pixels needed inside one square to count as a red box
+const COOLDOWN_MS = 4000;      // minimum time between dings for the same square
+const GONE_AFTER_MS = 2500;    // a square must be empty this long before it can ding again
+const CROP_SIZE = 480;         // each square is enlarged to this size for the detector
 
-// A small hidden canvas used to look at the colors in each frame.
-const W = 320, H = 240;
 const scan = document.createElement('canvas');
-scan.width = W; scan.height = H;
 const sctx = scan.getContext('2d', { willReadFrequently: true });
+const crop = document.createElement('canvas');
+crop.width = CROP_SIZE; crop.height = Math.round(CROP_SIZE * 0.75);
+const cctx = crop.getContext('2d', { willReadFrequently: true });
 
-function isRed(r, g, b) {
-  return r > 150 && r > g * 1.8 && r > b * 1.8;
-}
-
-// Looks for bright red pixels. A drawn rectangle outline is thin, so we count the red pixels
-// and find the area they cover. Returns a box or null.
-function findRed() {
+// Find the TV screen: the biggest bright area. Returns a box in video pixels.
+function findScreen() {
+  const W = 160, H = Math.round(160 * video.videoHeight / video.videoWidth);
+  scan.width = W; scan.height = H;
   sctx.drawImage(video, 0, 0, W, H);
   const d = sctx.getImageData(0, 0, W, H).data;
-  let count = 0, minX = W, minY = H, maxX = 0, maxY = 0;
+
+  // Average brightness, so the threshold fits the room.
+  let sum = 0;
+  for (let i = 0; i < d.length; i += 4) sum += (d[i] + d[i+1] + d[i+2]) / 3;
+  const avg = sum / (d.length / 4);
+  const limit = Math.max(avg * 1.15, 70);
+
+  // Count bright pixels in each row and column to find the screen edges.
+  const rows = new Array(H).fill(0), cols = new Array(W).fill(0);
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 4;
-      if (isRed(d[i], d[i+1], d[i+2])) {
-        count++;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
+      // The TV picture is bluish and bright, so also count blue-heavy pixels.
+      const bright = (d[i] + d[i+1] + d[i+2]) / 3;
+      if (bright > limit || d[i+2] > d[i] * 1.3 && d[i+2] > 90) { rows[y]++; cols[x]++; }
     }
   }
-  if (count < RED_MIN_PIXELS) return null;
-  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY, count };
+  const rowMin = W * 0.35, colMin = H * 0.35;
+  let top = rows.findIndex(v => v > rowMin);
+  let bottom = H - 1 - [...rows].reverse().findIndex(v => v > rowMin);
+  let left = cols.findIndex(v => v > colMin);
+  let right = W - 1 - [...cols].reverse().findIndex(v => v > colMin);
+
+  const ok = top >= 0 && left >= 0 && bottom > top + H * 0.2 && right > left + W * 0.2;
+  if (!ok) return { x: 0, y: 0, w: video.videoWidth, h: video.videoHeight, found: false };
+  const sx = video.videoWidth / W, sy = video.videoHeight / H;
+  return { x: left * sx, y: top * sy, w: (right - left) * sx, h: (bottom - top) * sy, found: true };
 }
 
+function isRed(r, g, b) { return r > 140 && r > g * 1.8 && r > b * 1.8; }
+
 function ding() {
-  if (!audioCtx) return;
   const now = audioCtx.currentTime;
   [880, 1320].forEach((freq, i) => {
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.type = 'sine';
     osc.frequency.value = freq;
-    gain.gain.setValueAtTime(0.0001, now + i * 0.15);
-    gain.gain.exponentialRampToValueAtTime(0.5, now + i * 0.15 + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.15 + 0.8);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.5, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.7);
     osc.connect(gain).connect(audioCtx.destination);
-    osc.start(now + i * 0.15);
-    osc.stop(now + i * 0.15 + 0.9);
+    osc.start(now);
+    osc.stop(now + 0.8);
   });
+}
+
+function playDings(n) {
+  if (!audioCtx) return;
+  ding();
+  if (n >= 2) setTimeout(ding, 450);
 }
 
 async function openCamera() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 } },
+    video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
     audio: false
   });
   video.srcObject = stream;
@@ -115,6 +139,9 @@ async function openCamera() {
   overlay.height = video.videoHeight;
 }
 
+let screenBox = null;
+let screenCheckedAt = 0;
+
 async function loop() {
   if (!running) return;
   if (video.readyState >= 2) {
@@ -122,53 +149,92 @@ async function loop() {
       overlay.width = video.videoWidth;
       overlay.height = video.videoHeight;
     }
-    octx.clearRect(0, 0, overlay.width, overlay.height);
-    octx.lineWidth = 4;
-    octx.font = '20px -apple-system, sans-serif';
-
-    let found = false;
-
-    // 1. Red box detection (works right away).
-    const red = findRed();
-    if (red) {
-      found = true;
-      const sx = overlay.width / W, sy = overlay.height / H;
-      octx.strokeStyle = '#ffd400';
-      octx.fillStyle = '#ffd400';
-      octx.strokeRect(red.x * sx, red.y * sy, red.w * sx, red.h * sy);
-      octx.fillText('Red box', red.x * sx + 6, red.y * sy + 24);
-    }
-
-    // 2. Person detection (once the model has loaded).
-    if (model) {
-      const results = await model.detect(video);
-      const people = results.filter(r => r.class === 'person' && r.score >= MIN_CONFIDENCE);
-      octx.strokeStyle = '#00ff66';
-      octx.fillStyle = '#00ff66';
-      people.forEach(p => {
-        const [x, y, w, h] = p.bbox;
-        octx.strokeRect(x, y, w, h);
-        octx.fillText('Person ' + Math.round(p.score * 100) + '%', x + 6, y + 24);
-      });
-      if (people.length > 0) found = true;
-    }
-
-    // Ding when something newly appears.
     const now = Date.now();
-    if (found) {
-      if (!detectedBefore && now - lastSeen > GONE_AFTER_MS && now - lastDing > COOLDOWN_MS) {
-        ding();
-        lastDing = now;
-        statusEl.textContent = 'Customer!';
+
+    // Re-find the TV screen every 5 seconds, in case the phone moves.
+    if (!screenBox || now - screenCheckedAt > 5000) {
+      screenBox = findScreen();
+      screenCheckedAt = now;
+    }
+    const S = screenBox;
+
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+    octx.lineWidth = 3;
+    octx.font = '22px -apple-system, sans-serif';
+
+    // Outline the screen we found.
+    octx.strokeStyle = S.found ? '#ffffff' : '#ff8800';
+    octx.strokeRect(S.x, S.y, S.w, S.h);
+
+    const zw = S.w / 2, zh = S.h / 2;
+    let alert = null;
+
+    for (let i = 0; i < 4; i++) {
+      const z = ZONES[i];
+      const zx = S.x + (i % 2) * zw;
+      const zy = S.y + Math.floor(i / 2) * zh;
+
+      // Draw the square outline and its name.
+      octx.strokeStyle = 'rgba(255,255,255,0.5)';
+      octx.lineWidth = 2;
+      octx.strokeRect(zx, zy, zw, zh);
+      octx.fillStyle = '#ffffff';
+      octx.fillText(z.name, zx + 8, zy + 26);
+
+      // Cut this square out and enlarge it.
+      cctx.drawImage(video, zx, zy, zw, zh, 0, 0, crop.width, crop.height);
+
+      let found = false;
+
+      // Red box check inside this square.
+      const img = cctx.getImageData(0, 0, crop.width, crop.height).data;
+      let reds = 0;
+      for (let p = 0; p < img.length; p += 4) {
+        if (isRed(img[p], img[p+1], img[p+2])) reds++;
       }
-      detectedBefore = true;
-      lastSeen = now;
-    } else if (now - lastSeen > GONE_AFTER_MS) {
-      detectedBefore = false;
-      statusEl.textContent = model ? 'Watching...' : 'Watching (loading person detector...)';
+      // The crop is enlarged, so scale the pixel limit to match.
+      const redLimit = RED_MIN_PIXELS * (crop.width / Math.max(zw, 1)) * (crop.height / Math.max(zh, 1)) * 4;
+      if (reds > redLimit) {
+        found = true;
+        octx.strokeStyle = '#ffd400';
+        octx.lineWidth = 4;
+        octx.strokeRect(zx + 4, zy + 4, zw - 8, zh - 8);
+      }
+
+      // Person check inside this square.
+      if (model) {
+        const results = await model.detect(crop);
+        const people = results.filter(r => r.class === 'person' && r.score >= MIN_CONFIDENCE);
+        octx.strokeStyle = '#00ff66';
+        octx.lineWidth = 3;
+        people.forEach(p => {
+          const [bx, by, bw, bh] = p.bbox;
+          octx.strokeRect(zx + bx * zw / crop.width, zy + by * zh / crop.height,
+                          bw * zw / crop.width, bh * zh / crop.height);
+        });
+        if (people.length > 0) found = true;
+      }
+
+      // Ding logic for this square.
+      if (found) {
+        if (!z.present && now - z.lastSeen > GONE_AFTER_MS && now - z.lastDing > COOLDOWN_MS) {
+          playDings(z.dings);
+          z.lastDing = now;
+          alert = z.name;
+        }
+        z.present = true;
+        z.lastSeen = now;
+      } else if (now - z.lastSeen > GONE_AFTER_MS) {
+        z.present = false;
+      }
+    }
+
+    if (alert) {
+      statusEl.textContent = 'Customer: ' + alert;
+      setTimeout(() => { if (statusEl.textContent.startsWith('Customer')) statusEl.textContent = 'Watching...'; }, 3000);
     }
   }
-  setTimeout(loop, 250);
+  setTimeout(loop, 200);
 }
 
 async function keepAwake() {
@@ -187,10 +253,9 @@ startBtn.addEventListener('click', async () => {
     keepAwake();
     statusEl.textContent = 'Watching (loading person detector...)';
     loop();
-    // Load the person model in the background so red box detection starts immediately.
     cocoSsd.load({ base: 'lite_mobilenet_v2' })
-      .then(m => { model = m; })
-      .catch(e => { statusEl.textContent = 'Person detector failed to load. Red box still works.'; });
+      .then(m => { model = m; statusEl.textContent = 'Watching...'; })
+      .catch(e => { statusEl.textContent = 'Person detector failed to load. Red boxes still work.'; });
   } catch (e) {
     statusEl.textContent = 'Problem: ' + (e.message || e);
     startBtn.hidden = false;
@@ -199,6 +264,7 @@ startBtn.addEventListener('click', async () => {
 
 flipBtn.addEventListener('click', async () => {
   facing = facing === 'environment' ? 'user' : 'environment';
+  screenBox = null;
   try { await openCamera(); } catch (e) { statusEl.textContent = 'Could not switch camera.'; }
 });
 
